@@ -13,7 +13,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from '
 import type { EventBus, FollowUpSequenceConfig } from '@omni/core';
 import type { Database } from '@omni/db';
 import { chatFollowUpState, chats, instances } from '@omni/db';
-import { eq, sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { FollowUpLifecycleService } from '../services/follow-up-lifecycle';
 import { FollowUpSweeperService } from '../services/follow-up-sweeper';
 import { describeWithDb, getTestDb } from './db-helper';
@@ -503,5 +503,113 @@ describeWithDb('FollowUpSweeperService (integration)', () => {
     expect(row.disarmReason).toBe('customer_replied');
     expect(row.nextFireAt).toBeNull();
     // `afterEach` strips agentPaused.
+  });
+
+  async function seedRearmCandidates(
+    settingsList: Array<Record<string, unknown>>,
+    inboundAt: Date,
+    instanceFollowUpConfig?: FollowUpSequenceConfig,
+  ): Promise<{ instanceId: string; chatIds: string[] }> {
+    const [instance] = await db
+      .insert(instances)
+      .values({
+        name: `test-follow-up-switched-off-${crypto.randomUUID()}`,
+        channel: 'whatsapp-baileys' as const,
+        ...(instanceFollowUpConfig ? { followUpConfig: instanceFollowUpConfig } : {}),
+      })
+      .returning();
+    const created = await db
+      .insert(chats)
+      .values(
+        settingsList.map((settings) => ({
+          instanceId: instance.id,
+          externalId: `chat-${crypto.randomUUID()}`,
+          chatType: 'dm' as const,
+          channel: 'whatsapp-baileys' as const,
+          name: 'Switched Off Test',
+          settings,
+        })),
+      )
+      .returning();
+    await db.insert(chatFollowUpState).values(
+      created.map((chat) => ({
+        chatId: chat.id,
+        instanceId: instance.id,
+        agentId: null,
+        sequenceConfig: config(),
+        sequenceIndex: 1,
+        lastAgentMessageAt: inboundAt,
+        nextFireAt: null,
+        disarmReason: 'customer_replied' as const,
+        disarmedAt: inboundAt,
+        lastInboundCustomerMessageAt: inboundAt,
+      })),
+    );
+    return { instanceId: instance.id, chatIds: created.map((chat) => chat.id) };
+  }
+
+  async function removeRearmCandidates(instanceIds: string[]): Promise<void> {
+    await db.delete(chatFollowUpState).where(inArray(chatFollowUpState.instanceId, instanceIds));
+    await db.delete(chats).where(inArray(chats.instanceId, instanceIds));
+    await db.delete(instances).where(inArray(instances.id, instanceIds));
+  }
+
+  async function disarmReasonOf(chatId: string): Promise<string | null> {
+    const [row] = await db
+      .select({ disarmReason: chatFollowUpState.disarmReason })
+      .from(chatFollowUpState)
+      .where(eq(chatFollowUpState.chatId, chatId))
+      .limit(1);
+    return row?.disarmReason ?? null;
+  }
+
+  test('a chat whose follow-up is switched off is not re-armed from the stored config', async () => {
+    const seeded = await seedRearmCandidates(
+      [{ followUpConfig: config({ enabled: false }) }],
+      new Date(Date.now() - 30 * MS_PER_MINUTE),
+    );
+    try {
+      const stats = await service.sweep();
+
+      expect(stats.rearmed).toBe(0);
+      expect(await disarmReasonOf(seeded.chatIds[0] as string)).toBe('customer_replied');
+      expect(publishedEvents.map((event) => event.type)).not.toContain('follow_up.armed');
+    } finally {
+      await removeRearmCandidates([seeded.instanceId]);
+    }
+  });
+
+  test('switched-off chats do not hold back an eligible row behind them', async () => {
+    const now = Date.now();
+    const off = await seedRearmCandidates(
+      Array.from({ length: 100 }, () => ({ followUpConfig: config({ enabled: false }) })),
+      new Date(now - 60 * MS_PER_MINUTE),
+    );
+    const eligible = await seedRearmCandidates([{}], new Date(now - 30 * MS_PER_MINUTE));
+    try {
+      const stats = await service.sweep();
+
+      expect(stats.rearmed).toBe(1);
+      expect(await disarmReasonOf(eligible.chatIds[0] as string)).toBeNull();
+      expect(await disarmReasonOf(off.chatIds[0] as string)).toBe('customer_replied');
+    } finally {
+      await removeRearmCandidates([off.instanceId, eligible.instanceId]);
+    }
+  });
+
+  test('an instance switched off blocks the re-arm unless the chat switches it back on', async () => {
+    const seeded = await seedRearmCandidates(
+      [{}, { followUpConfig: config() }],
+      new Date(Date.now() - 30 * MS_PER_MINUTE),
+      config({ enabled: false }),
+    );
+    try {
+      await service.sweep();
+
+      expect(await disarmReasonOf(seeded.chatIds[0] as string)).toBe('customer_replied');
+      expect(await disarmReasonOf(seeded.chatIds[1] as string)).toBeNull();
+    } finally {
+      await removeRearmCandidates([seeded.instanceId]);
+    }
   });
 });
